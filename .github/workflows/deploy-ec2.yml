@@ -27,9 +27,11 @@ jobs:
       EC2_INSTANCE_ID: i-0a4acfe5732fe620f
 
     steps:
+      # 1. Checkout GitHub repository
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      # 2. Configure Node.js
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
@@ -37,30 +39,162 @@ jobs:
           cache: npm
           cache-dependency-path: mern/client/package-lock.json
 
+      # 3. Install frontend dependencies
       - name: Install frontend dependencies
         working-directory: mern/client
         run: npm ci
 
+      # 4. Build React frontend
       - name: Build React frontend
         working-directory: mern/client
         env:
           NODE_OPTIONS: --max-old-space-size=2048
         run: npm run build
 
+      # 5. Package frontend
       - name: Package frontend
         run: |
           tar -czf frontend.tar.gz -C mern/client/dist .
 
+      # 6. Diagnose GitHub OIDC token before AWS authentication
+      - name: Diagnose GitHub OIDC token
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import base64
+          import urllib.request
+          import urllib.parse
+          import urllib.error
+
+          print("=== GITHUB OIDC DIAGNOSTICS ===")
+
+          try:
+              token_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+              request_token = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+
+              separator = "&" if "?" in token_url else "?"
+              token_url += separator + urllib.parse.urlencode({
+                  "audience": "sts.amazonaws.com"
+              })
+
+              req = urllib.request.Request(
+                  token_url,
+                  headers={
+                      "Authorization": "Bearer " + request_token
+                  }
+              )
+
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  token_response = json.load(response)
+                  token = token_response["value"]
+
+              # Decode claims only. Never print or expose the JWT.
+              parts = token.split(".")
+              if len(parts) != 3:
+                  raise ValueError("Unexpected JWT format")
+
+              def decode_part(part):
+                  part += "=" * (-len(part) % 4)
+                  return json.loads(
+                      base64.urlsafe_b64decode(part)
+                  )
+
+              header = decode_part(parts[0])
+              claims = decode_part(parts[1])
+
+              print("\n--- JWT HEADER ---")
+              print("Algorithm:", header.get("alg"))
+              print("Signing key ID:", header.get("kid"))
+
+              print("\n--- JWT CLAIMS ---")
+
+              for key in [
+                  "iss",
+                  "aud",
+                  "sub",
+                  "repository",
+                  "repository_id",
+                  "repository_owner",
+                  "repository_owner_id",
+                  "ref",
+                  "iat",
+                  "exp"
+              ]:
+                  print(f"{key}: {claims.get(key)}")
+
+              print("\n--- EXPECTED VALUES ---")
+              print(
+                  "Expected issuer:",
+                  "https://token.actions.githubusercontent.com"
+              )
+              print("Expected audience:", "sts.amazonaws.com")
+              print(
+                  "Expected subject:",
+                  "repo:arfat-san@217895554/"
+                  "mern-employee-records-azure@1447003695:"
+                  "ref:refs/heads/main"
+              )
+
+              print("\n--- OIDC DISCOVERY CHECK ---")
+
+              discovery_url = (
+                  "https://token.actions.githubusercontent.com/"
+                  ".well-known/openid-configuration"
+              )
+
+              with urllib.request.urlopen(
+                  discovery_url, timeout=20
+              ) as response:
+                  metadata = json.load(response)
+                  print("Discovery HTTP:", response.status)
+                  print("Discovery issuer:", metadata.get("issuer"))
+                  jwks_uri = metadata["jwks_uri"]
+
+              print("\n--- JWKS CHECK ---")
+
+              with urllib.request.urlopen(
+                  jwks_uri, timeout=20
+              ) as response:
+                  jwks = json.load(response)
+                  print("JWKS HTTP:", response.status)
+
+                  keys = jwks.get("keys", [])
+                  key_ids = [key.get("kid") for key in keys]
+
+                  print("Number of signing keys:", len(keys))
+                  print("Signing key IDs:", key_ids)
+                  print(
+                      "JWT key ID found in JWKS:",
+                      header.get("kid") in key_ids
+                  )
+
+              print("\nOIDC diagnostic completed.")
+
+          except Exception as error:
+              print("\nOIDC diagnostic encountered an error:")
+              print(type(error).__name__, str(error))
+              print(
+                  "The AWS authentication step will still run "
+                  "to capture its own error."
+              )
+          PY
+
+      # 7. Configure AWS credentials through OIDC
       - name: Configure AWS credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v6.3.1
         with:
           role-to-assume: arn:aws:iam::068712668710:role/GitHubActions-EmployeeRecords-Deploy-Role
           role-session-name: EmployeeRecordsEC2Deploy
           aws-region: ap-south-1
+          allowed-account-ids: '068712668710'
 
+      # 8. Verify AWS authentication
       - name: Verify AWS authentication
         run: aws sts get-caller-identity
 
+      # 9. Upload frontend build to S3
       - name: Upload frontend build to S3
         run: |
           aws s3 cp frontend.tar.gz \
@@ -68,6 +202,7 @@ jobs:
             --region "${AWS_REGION}" \
             --only-show-errors
 
+      # 10. Prepare EC2 deployment script
       - name: Prepare EC2 deployment script
         env:
           DEPLOY_SHA: ${{ github.sha }}
@@ -80,7 +215,6 @@ jobs:
           S3_BUCKET="mern-employee-records-artifacts-068712668710-ap-south-1"
           S3_KEY="releases/__DEPLOY_SHA__/frontend.tar.gz"
 
-          REPO_DIR="/home/ubuntu/mern-employee-records-azure"
           WORK_DIR="/tmp/employee-records-__DEPLOY_SHA__"
           STAGE_DIR="/var/www/employee-records-stage-__DEPLOY_SHA__"
           BACKUP_DIR="/var/www/employee-records-backup-__DEPLOY_SHA__"
@@ -129,18 +263,33 @@ jobs:
             pm2 save
           '
 
-          # Verify backend health before switching frontend
-          curl -fsS -o /dev/null http://127.0.0.1:5050/record
+          # Wait for backend health check
+          BACKEND_READY=0
+
+          for attempt in $(seq 1 20); do
+            if curl -fsS -o /dev/null http://127.0.0.1:5050/record; then
+              BACKEND_READY=1
+              break
+            fi
+            echo "Waiting for backend... attempt $attempt"
+            sleep 2
+          done
+
+          if [ "$BACKEND_READY" -ne 1 ]; then
+            echo "Backend health check failed."
+            exit 1
+          fi
 
           # Prepare frontend permissions
           chown -R ubuntu:www-data "$STAGE_DIR"
           chmod -R a+rX "$STAGE_DIR"
 
-          # Replace the previous frontend build
+          # Preserve previous frontend build
           if [ -d "$WEB_ROOT" ]; then
             mv "$WEB_ROOT" "$BACKUP_DIR"
           fi
 
+          # Activate new frontend build
           if ! mv "$STAGE_DIR" "$WEB_ROOT"; then
             if [ -d "$BACKUP_DIR" ]; then
               mv "$BACKUP_DIR" "$WEB_ROOT"
@@ -151,9 +300,11 @@ jobs:
           # Reload Nginx
           if ! systemctl reload nginx; then
             rm -rf "$WEB_ROOT"
+
             if [ -d "$BACKUP_DIR" ]; then
               mv "$BACKUP_DIR" "$WEB_ROOT"
             fi
+
             systemctl reload nginx || true
             exit 1
           fi
@@ -176,6 +327,7 @@ jobs:
           jq -n --rawfile script deploy-ec2-final.sh \
             '{commands: [$script]}' > ssm-parameters.json
 
+      # 11. Send deployment command to EC2
       - name: Send deployment command to EC2
         env:
           DEPLOY_SHA: ${{ github.sha }}
@@ -207,24 +359,29 @@ jobs:
             echo "Deployment status: $STATUS"
 
             if [ "$STATUS" = "Success" ]; then
+
               aws ssm get-command-invocation \
                 --command-id "$COMMAND_ID" \
                 --instance-id "$EC2_INSTANCE_ID" \
                 --region "$AWS_REGION" \
                 --query "StandardOutputContent" \
                 --output text
+
               exit 0
             fi
 
             case "$STATUS" in
               Failed|TimedOut|Cancelled|Cancelling|DeliveryTimedOut|ExecutionTimedOut|Undeliverable|Terminated)
+
                 echo "EC2 deployment failed."
+
                 aws ssm get-command-invocation \
                   --command-id "$COMMAND_ID" \
                   --instance-id "$EC2_INSTANCE_ID" \
                   --region "$AWS_REGION" \
                   --query '{Status:Status,ResponseCode:ResponseCode,Stdout:StandardOutputContent,Stderr:StandardErrorContent}' \
                   --output json || true
+
                 exit 1
                 ;;
             esac
